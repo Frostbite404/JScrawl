@@ -14,6 +14,7 @@ Confidence scale (0-5):
 import json
 import os
 import re
+from bisect import bisect_right
 from dataclasses import dataclass, field, asdict
 from typing import List, Optional
 
@@ -671,7 +672,7 @@ VULNERABILITY_PATTERNS: List[ScanPattern] = [
     ),
     ScanPattern(
         name="localStorage Sensitive Data",
-        pattern=r'localStorage\.setItem\s*\(\s*["\'](?:token|auth|session|password|secret|key|jwt|credential|refresh_token|access_token)["\']',
+        pattern=r'localStorage\.setItem\s*\(\s*["\'][\w.\-]*(?:token|auth|session|password|passwd|secret|apikey|api_key|jwt|credential)[\w.\-]*["\']',
         base_confidence=4,
         category="Insecure Storage",
         description="Sensitive data stored in localStorage — accessible to any JS on the page",
@@ -679,7 +680,7 @@ VULNERABILITY_PATTERNS: List[ScanPattern] = [
     ),
     ScanPattern(
         name="sessionStorage Sensitive Data",
-        pattern=r'sessionStorage\.setItem\s*\(\s*["\'](?:token|auth|session|password|secret|key|jwt|credential)["\']',
+        pattern=r'sessionStorage\.setItem\s*\(\s*["\'][\w.\-]*(?:token|auth|session|password|passwd|secret|apikey|api_key|jwt|credential)[\w.\-]*["\']',
         base_confidence=3,
         category="Insecure Storage",
         description="Sensitive data stored in sessionStorage",
@@ -1062,12 +1063,18 @@ _STATIC_MARKERS = (
 )
 
 
+def _sink_rhs(window: str, matched: str) -> str:
+    """The part of the statement after the sink, i.e. the value flowing into it."""
+    return window[window.find(matched) + len(matched):] if matched in window else window
+
+
 def _looks_static(window: str, matched: str) -> bool:
     """True if the sink appears to be fed by a string literal / constant."""
-    rhs = window[window.find(matched) + len(matched):] if matched in window else window
+    rhs = _sink_rhs(window, matched)
     lhs = window[:window.find(matched)] if matched in window else window
-    # If any user-controlled source is anywhere in the window, it's not static.
-    if any(src in window for src in _USER_SOURCES):
+    # Only the value written into the sink matters. Element lookups on the
+    # left-hand side (e.g. getElementById('x').innerHTML = ...) are not taint.
+    if any(src in rhs for src in _USER_SOURCES):
         return False
     # Strip the leading assignment operator(s) and whitespace, then check for a
     # string-literal opening quote (", ', `) on the RHS.
@@ -1081,9 +1088,10 @@ def _looks_static(window: str, matched: str) -> bool:
     return False
 
 
-def _looks_user_controlled(window: str) -> bool:
-    """True if a user-controlled source feeds the sink in the captured window."""
-    return any(src in window for src in _USER_SOURCES)
+def _looks_user_controlled(window: str, matched: str = "") -> bool:
+    """True if a user-controlled source feeds the sink (right-hand side only)."""
+    rhs = _sink_rhs(window, matched) if matched else window
+    return any(src in rhs for src in _USER_SOURCES)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -1108,6 +1116,10 @@ class Finding:
     entropy: Optional[float] = None
     in_comment: bool = False
     in_test_file: bool = False
+    # Filled by the local LLM analysis layer (local_llm.py) when --llm is used
+    finding_id: str = ""
+    validation_status: str = "candidate"
+    llm: Optional[dict] = None
 
 
 @dataclass
@@ -1240,7 +1252,7 @@ class JSScanner:
             if _looks_static(window, matched_text):
                 # Built from string literals / known-safe data -> likely not exploitable
                 score = max(0, score - 2)
-            elif _looks_user_controlled(window):
+            elif _looks_user_controlled(window, matched_text):
                 # Fed by user input (params, query, location, event, etc.) -> real risk
                 score = min(5, score + 1)
 
@@ -1257,6 +1269,11 @@ class JSScanner:
             return
 
         lines = content.split("\n")
+        # Offsets where each line starts, so a match position maps to its
+        # line number by binary search instead of re-counting from the top.
+        line_starts = [0]
+        for ln in lines[:-1]:
+            line_starts.append(line_starts[-1] + len(ln) + 1)
         seen_keys = set()  # Deduplicate within a file
 
         # Node.js detection for browser-only finding dampening
@@ -1272,8 +1289,8 @@ class JSScanner:
 
             for match in regex.finditer(content):
                 # Calculate line/column
-                line_num = content[: match.start()].count("\n") + 1
-                col = match.start() - content.rfind("\n", 0, match.start()) - 1
+                line_num = bisect_right(line_starts, match.start())
+                col = match.start() - line_starts[line_num - 1]
 
                 # Get context line
                 context_line = lines[line_num - 1].strip() if 0 < line_num <= len(lines) else ""
@@ -1558,6 +1575,7 @@ class JSScanner:
                 "severity", "confidence", "category", "finding",
                 "file", "line", "column", "matched_text", "entropy",
                 "in_comment", "in_test_file", "description", "remediation",
+                "finding_id", "validation_status", "llm_verdict", "llm_confidence",
             ])
             for fnd in sorted(
                 self.results.findings,
@@ -1570,5 +1588,8 @@ class JSScanner:
                     f"{fnd.entropy:.2f}" if fnd.entropy is not None else "",
                     fnd.in_comment, fnd.in_test_file,
                     fnd.description, fnd.remediation,
+                    fnd.finding_id, fnd.validation_status,
+                    (fnd.llm or {}).get("verdict", ""),
+                    (fnd.llm or {}).get("model_confidence", ""),
                 ])
         console.print(f"[bold green]📊 CSV report saved to:[/bold green] {output_path}")

@@ -167,6 +167,51 @@ Examples:
         help="Disable automatic HTML report generation",
     )
 
+    # Local LLM analysis (advisory; findings never leave the machine)
+    parser.add_argument(
+        "--llm",
+        action="store_true",
+        default=os.environ.get("JSCRAWL_LLM_ENABLED") == "1",
+        help="Review findings with a locally hosted LLM (Ollama-compatible API)",
+    )
+    parser.add_argument(
+        "--llm-url",
+        default=os.environ.get("JSCRAWL_LLM_URL", "http://127.0.0.1:11434"),
+        help="Local LLM endpoint (default: http://127.0.0.1:11434)",
+    )
+    parser.add_argument(
+        "--llm-model",
+        default=os.environ.get("JSCRAWL_LLM_MODEL", "qwen2.5-coder:7b"),
+        help="Model name served by the endpoint (default: qwen2.5-coder:7b)",
+    )
+    parser.add_argument(
+        "--llm-timeout",
+        type=int,
+        default=60,
+        metavar="SEC",
+        help="Seconds to wait for each model answer (default: 60)",
+    )
+    parser.add_argument(
+        "--llm-min-confidence",
+        type=int,
+        default=1,
+        metavar="N",
+        choices=range(6),
+        help="Only send findings with scanner confidence >= N to the model (default: 1)",
+    )
+    parser.add_argument(
+        "--llm-max",
+        type=int,
+        default=200,
+        metavar="N",
+        help="Maximum findings to send to the model, highest confidence first (default: 200)",
+    )
+    parser.add_argument(
+        "--llm-plans",
+        action="store_true",
+        help="Ask the model for lab-only verification checklists (never executed; need approval)",
+    )
+
     # SSL
     parser.add_argument(
         "--no-verify",
@@ -182,6 +227,48 @@ Examples:
     )
 
     return parser.parse_args()
+
+
+def run_llm_review(scan_results, args):
+    """Attach advisory local-LLM assessments to scan findings. Never fails the scan."""
+    from rich.table import Table
+    from local_llm import LocalLLMClient, analyse_findings
+
+    try:
+        client = LocalLLMClient(
+            url=args.llm_url, model=args.llm_model, timeout=args.llm_timeout, plans=args.llm_plans,
+        )
+    except ValueError as e:
+        console.print(f"[bold red]LLM disabled:[/bold red] {e}")
+        return None
+
+    if not client.check():
+        console.print(
+            f"[yellow]⚠ Local model '{args.llm_model}' not reachable at {args.llm_url}. "
+            "Continuing with deterministic results only.[/yellow]"
+        )
+    else:
+        console.print(
+            f"\n[bold magenta]🧠 Reviewing findings with local model {args.llm_model} "
+            f"(secrets redacted before inference)...[/bold magenta]"
+        )
+
+    stats = analyse_findings(
+        scan_results.findings, client,
+        min_confidence=args.llm_min_confidence, max_findings=args.llm_max,
+    )
+
+    table = Table(title="[bold]Local LLM Review[/bold]", border_style="magenta")
+    table.add_column("Validation status", style="bold")
+    table.add_column("Findings", justify="right")
+    for key, label in [("likely_valid", "Likely valid"), ("needs_review", "Needs analyst review"),
+                       ("false_positive", "Likely false positive"), ("candidate", "Not reviewed (candidate)")]:
+        table.add_row(label, str(stats[key]))
+    table.add_row("[dim]Model errors / timeouts[/dim]", str(stats["errors"]))
+    table.add_row("[dim]Secrets redacted before inference[/dim]", str(stats["redactions"]))
+    table.add_row("[dim]Median latency per finding[/dim]", f'{stats["median_latency_ms"]} ms')
+    console.print(table)
+    return stats
 
 
 def main():
@@ -203,6 +290,9 @@ def main():
             only_vulns=args.only_vulns,
         )
         results = scanner.scan_directory(args.scan_only)
+
+        if args.llm:
+            run_llm_review(results, args)
 
         if args.report:
             scanner.export_json(args.report)
@@ -296,12 +386,16 @@ def main():
         )
         scan_results = scanner.scan_directory(output_dir)
 
+        llm_stats = run_llm_review(scan_results, args) if args.llm else None
+
         # JSON report
         report_path = args.report or os.path.join(output_dir, "scan_report.json")
         full_report = {
             "crawl": crawl_results,
             "scan": scan_results.to_dict(),
         }
+        if llm_stats is not None:
+            full_report["llm_review"] = llm_stats
         with open(report_path, "w") as f:
             json.dump(full_report, f, indent=2, default=str)
         console.print(f"\n[bold green]📋 JSON report:[/bold green] {report_path}")

@@ -80,6 +80,15 @@ def generate_html_report(scan_results, crawl_results=None, output_path="jscrawl_
             flags.append('<span class="flag">test file</span>')
         flags_html = " ".join(flags)
 
+        llm = getattr(f, "llm", None) or {}
+        llm_html = ""
+        if llm:
+            status = _escape(getattr(f, "validation_status", "candidate").replace("_", " "))
+            conf = llm.get("model_confidence", 0)
+            note = _escape(llm.get("rationale", "") or llm.get("error", ""))
+            llm_html = (f'<div class="remed">🧠 LLM review: <strong>{status}</strong>'
+                        f' (model confidence {conf:.2f}) — {note}</div>')
+
         rows_html.append(f"""
         <tr class="finding-row" data-confidence="{f.confidence}" data-category="{_escape(f.category)}">
           <td class="col-conf">{_confidence_badge(f.confidence)}</td>
@@ -99,6 +108,7 @@ def generate_html_report(scan_results, crawl_results=None, output_path="jscrawl_
           <td class="col-desc">
             <div class="desc-text">{_escape(f.description)}</div>
             <div class="remed">🔧 {_escape(f.remediation)}</div>
+            {llm_html}
             <div class="context-line"><code>{_escape(f.context[:120])}</code></div>
           </td>
         </tr>""")

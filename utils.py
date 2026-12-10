@@ -194,6 +194,11 @@ def sanitize_filename(url, max_length=200):
     # Replace unsafe characters
     path = re.sub(r'[<>:"|?*]', '_', path)
 
+    # Drop "." / ".." segments and backslashes so a hostile URL such as
+    # /../../x.js cannot make the crawler write outside its output folder.
+    parts = [p for p in re.split(r"[/\\]+", path) if p not in ("", ".", "..")]
+    path = "/".join(parts) or "index"
+
     # Truncate if too long
     if len(path) > max_length:
         name, ext = os.path.splitext(path)

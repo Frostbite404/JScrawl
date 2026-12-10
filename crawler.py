@@ -6,6 +6,7 @@ Crawls web applications and downloads all JavaScript files.
 import os
 import re
 import time
+import urllib.robotparser
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse, urljoin
@@ -97,14 +98,44 @@ class JSCrawler:
         self.failed_downloads = []
         self.pages_crawled = 0
         self.total_js_size = 0
+        self.robots_skipped = []
+        self._load_robots()
 
     def _log(self, msg, style="dim"):
         """Print verbose log message."""
         if self.verbose:
             console.print(f"  [dim]▸[/dim] [{style}]{msg}[/{style}]")
 
+    def _load_robots(self):
+        """Read the target's robots.txt once, using the same session and cookies."""
+        self.robots = None
+        if self.ignore_robots:
+            return
+        parsed = urlparse(self.target_url)
+        robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+        try:
+            resp = self.session.get(robots_url, timeout=10, verify=self.verify_ssl)
+            if resp.status_code == 200 and "html" not in resp.headers.get("content-type", ""):
+                rp = urllib.robotparser.RobotFileParser()
+                rp.parse(resp.text.splitlines())
+                self.robots = rp
+                self._log(f"Loaded robots.txt from {robots_url}", style="blue")
+        except requests.exceptions.RequestException:
+            pass
+
+    def allowed_by_robots(self, url):
+        """True if robots.txt permits fetching this URL (or robots is ignored/absent)."""
+        if self.robots is None:
+            return True
+        ua = self.session.headers.get("User-Agent", "*")
+        return self.robots.can_fetch(ua, url)
+
     def _fetch_page(self, url):
         """Fetch a page and return the response, or None on failure."""
+        if not self.allowed_by_robots(url):
+            self._log(f"Skipped by robots.txt: {url}", style="yellow")
+            self.robots_skipped.append(url)
+            return None
         try:
             resp = self.session.get(url, timeout=15, allow_redirects=True, verify=self.verify_ssl)
             resp.raise_for_status()
@@ -196,6 +227,9 @@ class JSCrawler:
         """Download a JS file and save it locally. Returns the file size or 0 on failure."""
         if url in self.discovered_js:
             return 0  # Already downloaded
+        if not self.allowed_by_robots(url):
+            self.robots_skipped.append(url)
+            return 0
 
         try:
             resp = self.session.get(url, timeout=15, allow_redirects=True, verify=self.verify_ssl)
@@ -298,9 +332,8 @@ class JSCrawler:
                 self.pages_crawled += 1
                 content_type = resp.headers.get("content-type", "")
 
-                # If it's a JS file directly, download it
+                # If it's a JS file directly, queue it for download
                 if "javascript" in content_type or is_js_url(url):
-                    self.discovered_js[url] = None  # Mark for download
                     all_js_urls.add(url)
                     continue
 
@@ -394,6 +427,7 @@ class JSCrawler:
             "❌ Failed Downloads",
             f"[red]{len(self.failed_downloads)}[/red]" if self.failed_downloads else "[green]0[/green]",
         )
+        table.add_row("🤖 Skipped by robots.txt", str(len(self.robots_skipped)))
         table.add_row("💾 Total Size", format_size(self.total_js_size))
         table.add_row("📁 Output Directory", os.path.abspath(self.output_dir))
 
@@ -420,6 +454,7 @@ class JSCrawler:
             "failed_downloads": [
                 {"url": u, "error": e} for u, e in self.failed_downloads
             ],
+            "robots_skipped": list(self.robots_skipped),
             "total_size": self.total_js_size,
             "output_dir": os.path.abspath(self.output_dir),
         }

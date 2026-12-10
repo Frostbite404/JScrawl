@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+js_output/
+jscrawl_report_*.json
+jscrawl_report_*.html
+*.csv
+.venv/
+venv/
