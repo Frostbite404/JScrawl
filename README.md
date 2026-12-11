@@ -189,7 +189,7 @@ Major Project, B.Tech CSE, JECRC University, Jaipur (2026–27)
 - Sujay Isarani
 - Priyanshi Rajawat (QA testing)
 
-Guide: Dr. Archita Bhatnagar
+Guide: Mr. Harsh Singh
 
 ## ⚠️ Disclaimer
 
